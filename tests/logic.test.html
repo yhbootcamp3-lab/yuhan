@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <title>판정 로직 테스트 | Design Handoff Checker</title>
+  <style>
+    body { font-family: system-ui, 'Malgun Gothic', sans-serif; padding: 24px; color: #15181e; }
+    .pass { color: #157a3b; } .fail { color: #c42b30; font-weight: 700; }
+    li { margin: 4px 0; } #summary { font-size: 18px; font-weight: 700; margin-bottom: 12px; }
+  </style>
+</head>
+<body>
+  <h1>판정 로직 단위 테스트</h1>
+  <div id="summary"></div>
+  <ol id="results"></ol>
+  <script src="../js/util.js"></script>
+  <script src="../js/template.js"></script>
+  <script src="../js/model.js"></script>
+  <script src="../js/logic.js"></script>
+  <script>
+    const { model, logic, DEFAULT_TEMPLATE } = window.DHC;
+    const results = [];
+    function test(name, fn) {
+      try { fn(); results.push({ name, ok: true }); }
+      catch (e) { results.push({ name, ok: false, msg: e.message }); }
+    }
+    function eq(a, b, msg) { if (a !== b) throw new Error(`${msg || ''} 기대값 ${JSON.stringify(b)}, 실제값 ${JSON.stringify(a)}`); }
+    const fresh = () => model.buildProject(DEFAULT_TEMPLATE, { name: 'T' });
+    const allDone = () => { const p = fresh(); p.items.forEach((i) => { i.status = 'done'; }); return p; };
+    const req = (p) => p.items.find((i) => i.required && !i.conditional);
+    const opt = (p) => p.items.find((i) => !i.required && !i.conditional);
+    const verdict = (p) => logic.computeVerdict(p).code;
+
+    test('기본 템플릿: 9개 카테고리, 61개 항목', () => {
+      eq(DEFAULT_TEMPLATE.categories.length, 9);
+      eq(DEFAULT_TEMPLATE.categories.reduce((a, c) => a + c.items.length, 0), 61);
+    });
+    test('새 프로젝트는 NOT_REVIEWED', () => eq(verdict(fresh()), 'NOT_REVIEWED'));
+    test('새 프로젝트 완료율 0%, 누락 = 전체 항목', () => {
+      const p = fresh(); const s = logic.computeStats(p);
+      eq(s.completionRate, 0); eq(s.missing, p.items.length);
+    });
+    test('모든 항목 완료 → READY, 완료율 100%', () => {
+      const p = allDone(); eq(verdict(p), 'READY');
+      eq(logic.computeStats(p).completionRate, 1); eq(logic.computeStats(p).requiredRate, 1);
+    });
+    test('선택 항목 1개 미완료 → CONDITIONAL', () => { const p = allDone(); opt(p).status = 'todo'; eq(verdict(p), 'CONDITIONAL'); });
+    test('필수 항목 1개 미완료 → BLOCKED', () => { const p = allDone(); req(p).status = 'todo'; eq(verdict(p), 'BLOCKED'); });
+    test('필수 N/A 미승인 → BLOCKED, 승인 시 READY', () => {
+      const p = allDone(); const it = req(p); it.status = 'na'; it.naReason = 'x';
+      eq(verdict(p), 'BLOCKED'); eq(logic.computeStats(p).naPending, 1);
+      it.naApproval = { by: '관리자', at: new Date().toISOString() };
+      eq(verdict(p), 'READY');
+    });
+    test('선택 N/A는 승인 없이 READY', () => { const p = allDone(); const it = opt(p); it.status = 'na'; eq(verdict(p), 'READY'); });
+    test('선택 미완료 항목이 차단 사항이면 BLOCKED', () => { const p = allDone(); const it = opt(p); it.status = 'todo'; it.blocker = true; eq(verdict(p), 'BLOCKED'); });
+    test('완료된 항목의 차단 플래그는 무시', () => { const p = allDone(); req(p).blocker = true; eq(verdict(p), 'READY'); });
+    test('미확정 사항만 있으면 CONDITIONAL', () => { const p = allDone(); req(p).unresolved = true; eq(verdict(p), 'CONDITIONAL'); });
+    test('미적용 조건부 필수 항목은 계산에서 제외', () => {
+      const p = allDone(); const it = p.items.find((i) => i.required && i.conditional);
+      it.status = 'todo'; eq(verdict(p), 'BLOCKED');
+      it.applicable = false; eq(verdict(p), 'READY');
+      eq(logic.computeStats(p).excluded, 1);
+    });
+    test('플래그만 설정해도 검수 시작으로 간주', () => { const p = fresh(); p.items[0].unresolved = true; eq(verdict(p), 'BLOCKED'); });
+    test('필수 완료율 계산', () => {
+      const p = fresh(); const reqs = p.items.filter((i) => i.required && logic.isApplicable(i));
+      reqs.slice(0, Math.floor(reqs.length / 2)).forEach((i) => { i.status = 'done'; });
+      eq(logic.computeStats(p).requiredRate, Math.floor(reqs.length / 2) / reqs.length);
+    });
+    test('카테고리별 통계', () => {
+      const p = fresh(); const c = p.categories[0];
+      p.items.filter((i) => i.categoryId === c.id).forEach((i) => { i.status = 'done'; });
+      eq(logic.categoryStats(p)[c.id].rate, 1);
+    });
+    test('누락 사유 표시', () => {
+      const p = allDone(); const it = opt(p); it.status = 'todo'; it.blocker = true; it.unresolved = true;
+      eq(logic.missingReasons(it).map((r) => r.key).join(','), 'todo,blocker,unresolved');
+    });
+    test('데이터 검증: 올바른/잘못된 백업', () => {
+      eq(model.isValidData({ template: DEFAULT_TEMPLATE, projects: [fresh()] }), true);
+      eq(model.isValidData({ projects: 'x' }), false);
+    });
+
+    const failed = results.filter((r) => !r.ok).length;
+    document.getElementById('summary').innerHTML = failed ? `<span class="fail">${failed}개 실패</span> / ${results.length}개` : `<span class="pass">모두 통과 (${results.length}개)</span>`;
+    document.getElementById('results').innerHTML = results.map((r) => `<li class="${r.ok ? 'pass' : 'fail'}">${r.ok ? '✔' : '✖'} ${r.name}${r.msg ? ` — ${r.msg}` : ''}</li>`).join('');
+    window.__TEST_RESULTS__ = { total: results.length, failed };
+  </script>
+</body>
+</html>
